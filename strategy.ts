@@ -16,6 +16,8 @@ export interface StrategyConfig {
   lateMinRqSol: number;
   lateMaxRqSol: number;
   lateMinNet10Sol: number;
+  lateMinNet30Sol: number;
+  lateMinNet300Sol: number;
   lateStakeSol: number;
   lateMaxHoldSlots: number;
   lateStopLoss: number;
@@ -33,6 +35,8 @@ export interface StrategyConfig {
 
   // Shared execution / risk
   flowWindowSlots: number;
+  medWindowSlots: number;
+  longWindowSlots: number;
   minBuySol: number;
   buySlippageBps: number;
   reserveCapMarginBps: number;
@@ -50,7 +54,9 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   lateMinRqSol: 50,
   lateMaxRqSol: 76,
   lateMinNet10Sol: 1.0,
-  lateStakeSol: 1.5,
+  lateMinNet30Sol: 3.0,
+  lateMinNet300Sol: 5.0,
+  lateStakeSol: 2.2,
   lateMaxHoldSlots: 160,
   lateStopLoss: 0.45,
   lateTakeProfit: 2.5,
@@ -59,18 +65,20 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   dipDdMin: 0.30,
   dipDdMax: 0.50,
   dipMinNet10Sol: 1.0,
-  dipStakeSol: 0.4,
+  dipStakeSol: 0.5,
   dipMaxHoldSlots: 80,
   dipTakeProfit: 0.30,
   dipStopLoss: 0.25,
 
   flowWindowSlots: 10,
+  medWindowSlots: 30,
+  longWindowSlots: 300,
   minBuySol: 0.01,
   buySlippageBps: 1500,
   reserveCapMarginBps: 9800,
-  maxTotalExposureSol: 6.5,
+  maxTotalExposureSol: 8.0,
 
-  paceTargetCoins: 24,
+  paceTargetCoins: 26,
   paceWindowSecs: 21_600,
   paceProbeSol: 0.011,
   paceMinRqSol: 3.0,
@@ -145,22 +153,26 @@ export function createTradingBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
     return book;
   };
 
-  const recentFlow = (book: CoinBook, slot: number): { netSol: number; buys: number; last: TradeTick | null } => {
-    const cutoff = slot - cfg.flowWindowSlots;
-    let netSol = 0;
-    let buys = 0;
+  const recentFlow = (
+    book: CoinBook,
+    slot: number,
+  ): { net10: number; net30: number; net300: number; last: TradeTick | null } => {
+    const cut10 = slot - cfg.flowWindowSlots;
+    const cut30 = slot - cfg.medWindowSlots;
+    const cut300 = slot - cfg.longWindowSlots;
+    let net10 = 0;
+    let net30 = 0;
+    let net300 = 0;
     for (let i = book.trades.length - 1; i >= 0; i--) {
       const tr = book.trades[i]!;
-      if (tr.slot <= cutoff) break;
-      if (tr.buy) {
-        netSol += tr.sol;
-        buys += 1;
-      } else {
-        netSol -= tr.sol;
-      }
+      if (tr.slot <= cut300) break;
+      const signed = tr.buy ? tr.sol : -tr.sol;
+      net300 += signed;
+      if (tr.slot > cut30) net30 += signed;
+      if (tr.slot > cut10) net10 += signed;
     }
     const last = book.trades.length > 0 ? book.trades[book.trades.length - 1]! : null;
-    return { netSol, buys, last };
+    return { net10, net30, net300, last };
   };
 
   const computeBuyAmount = (state: BotState, mint: Pubkey, wantLamports: bigint, freeCash: bigint, txFee: bigint, currentExposure: bigint): bigint => {
@@ -225,7 +237,7 @@ export function createTradingBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
           const book = getOrCreateCoin(ev.mint, price);
           if (price > book.peakPrice) book.peakPrice = price;
           book.trades.push({ slot: ev.slot, buy: ev.is_buy, sol, price });
-          const pruneBefore = slot - cfg.flowWindowSlots - 2;
+          const pruneBefore = slot - cfg.longWindowSlots - 5;
           let drop = 0;
           while (drop < book.trades.length && book.trades[drop]!.slot <= pruneBefore) drop++;
           if (drop > 0) book.trades.splice(0, drop);
@@ -353,7 +365,9 @@ export function createTradingBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
           !book.triedLate &&
           rqSol >= cfg.lateMinRqSol &&
           rqSol <= cfg.lateMaxRqSol &&
-          flow.netSol >= cfg.lateMinNet10Sol
+          flow.net10 >= cfg.lateMinNet10Sol &&
+          flow.net30 >= cfg.lateMinNet30Sol &&
+          flow.net300 >= cfg.lateMinNet300Sol
         ) {
           chosenSleeve = 'LATE';
           wantLamports = lateTargetLamports;
@@ -361,7 +375,7 @@ export function createTradingBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         } else if (
           !book.triedDip &&
           rqSol >= cfg.dipMinRqSol &&
-          flow.netSol >= cfg.dipMinNet10Sol &&
+          flow.net10 >= cfg.dipMinNet10Sol &&
           book.peakPrice > 0
         ) {
           const drawdown = 1 - flow.last.price / book.peakPrice;
@@ -407,9 +421,12 @@ export function createTradingBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
             if (qualifiedMints.has(mint) || state.positions.has(mint) || positionsMeta.has(mint)) continue;
             if (pendingBuyMints.has(mint) || pendingSellMints.has(mint)) continue;
             const curve = state.curves.get(mint);
-            if (curve === undefined || curve.complete) continue;
+            const book = coins.get(mint);
+            if (curve === undefined || curve.complete || book === undefined || book.complete) continue;
             const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
             if (rqSol < cfg.paceMinRqSol) continue;
+            const lastTrade = book.trades.length > 0 ? book.trades[book.trades.length - 1]! : null;
+            if (lastTrade === null || !lastTrade.buy) continue;
 
             const amount = computeBuyAmount(state, mint, probeLamports, freeCash, txFee, totalExposure);
             if (amount < 10_000_000n || freeCash < amount + 2n * txFee) continue;
@@ -422,7 +439,6 @@ export function createTradingBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
               investedLamports: amount,
               exiting: false,
             });
-            qualifiedMints.add(mint);
             freeCash -= amount + txFee;
             totalExposure += amount;
             openPositions += 1;
